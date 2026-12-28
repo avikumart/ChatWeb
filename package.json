@@ -1,0 +1,26 @@
+{
+  "name": "chatweb",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Talk to any website — voice-first web interface, cross-browser MV3 extension, and full-stack AI grounding platform.",
+  "engines": {
+    "node": ">=24.0.0"
+  },
+  "scripts": {
+    "install:all": "npm --prefix backend install && npm --prefix extension install && npm --prefix web install",
+    "build:backend": "npm --prefix backend run build",
+    "build:extension": "npm --prefix extension run build",
+    "build:web": "npm --prefix web run build",
+    "package:ext": "npm --prefix extension run package",
+    "build:all": "npm run build:backend && npm run build:extension && npm run package:ext && npm run build:web",
+    "test:backend": "npm --prefix backend test",
+    "test:extension": "npm --prefix extension test",
+    "test:web": "npm --prefix web test",
+    "test:all": "npm run test:backend && npm run test:extension && npm run test:web",
+    "dev:backend": "npm --prefix backend run dev",
+    "dev:web": "npm --prefix web run dev",
+    "dev": "node -e \"const { spawn } = require('node:child_process'); const procs = [spawn('npm', ['--prefix', 'backend', 'run', 'dev'], { stdio: 'inherit', shell: true }), spawn('npm', ['--prefix', 'web', 'run', 'dev'], { stdio: 'inherit', shell: true })]; const stop = () => { for (const p of procs) p.kill('SIGTERM'); process.exit(0); }; process.on('SIGINT', stop); process.on('SIGTERM', stop);\"",
+    "start": "node backend/dist/server.js"
+  },
+  "license": "MIT"
+}

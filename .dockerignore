@@ -1,0 +1,34 @@
+# Version control & editor files
+.git
+.github
+.gitignore
+.vscode
+.idea
+.DS_Store
+
+# Environment & secrets
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+
+# Dependencies & build artifacts (built cleanly inside container)
+node_modules
+**/node_modules
+dist
+**/dist
+dist-tests
+**/dist-tests
+extension/chatweb-extension.zip
+coverage
+*.tsbuildinfo
+*.log
+tmp
+
+# Tests & docs not needed in runtime image
+**/tests
+docs
+README.md
+deploy
+cloudbuild.yaml

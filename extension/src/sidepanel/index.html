@@ -1,0 +1,177 @@
+<!doctype html>
+<html lang="en" data-theme="dark">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>ChatWeb — Talk to Any Website</title>
+    <link rel="stylesheet" href="sidepanel.css" />
+  </head>
+  <body>
+    <div class="app">
+      <!-- Top Header -->
+      <header class="header">
+        <div class="brand">
+          <img src="icons/icon-32.png" alt="ChatWeb" class="brand-icon" />
+          <div class="brand-text">
+            <span class="brand-name">ChatWeb</span>
+            <span id="status-pill" class="status-pill offline" role="status">
+              <span class="status-dot"></span>
+              <span id="status-text">Checking…</span>
+            </span>
+          </div>
+        </div>
+        <div class="header-actions">
+          <button id="btn-clear-hl" class="icon-btn" type="button" title="Clear page highlights" aria-label="Clear page highlights">
+            <svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.7">
+              <path d="M4 16l4-1 8-8-3-3-8 8-1 4z" />
+              <path d="M12 4l4 4" />
+            </svg>
+          </button>
+          <button id="btn-hud" class="icon-btn" type="button" title="Toggle Floating Voice HUD (Alt+Shift+V)" aria-label="Toggle floating Voice HUD">
+            <svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.7">
+              <rect x="2.5" y="6" width="15" height="8" rx="4" />
+              <circle cx="6.5" cy="10" r="1.8" fill="currentColor" stroke="none" />
+              <path d="M10.5 8.5v3M13 7.5v5M15.5 9v2" stroke-linecap="round" />
+            </svg>
+          </button>
+          <button id="btn-theme" class="icon-btn" type="button" title="Switch theme" aria-label="Switch theme">
+            <svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.7">
+              <path d="M10 3v1.5M10 15.5V17M3 10h1.5M15.5 10H17M5.05 5.05l1.06 1.06M13.89 13.89l1.06 1.06M14.95 5.05l-1.06 1.06M6.11 13.89l-1.06 1.06" stroke-linecap="round" />
+              <circle cx="10" cy="10" r="3.2" />
+            </svg>
+          </button>
+          <button id="btn-settings" class="icon-btn" type="button" title="Settings" aria-label="Open settings">
+            <svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.7">
+              <circle cx="10" cy="10" r="2.7" />
+              <path d="M10 2.5l.8 1.9a5.8 5.8 0 011.6.7l1.9-.7 1.4 1.4-.7 1.9c.3.5.5 1 .7 1.6l1.9.8v2l-1.9.8a5.8 5.8 0 01-.7 1.6l.7 1.9-1.4 1.4-1.9-.7a5.8 5.8 0 01-1.6.7L10 17.5h-2l-.8-1.9a5.8 5.8 0 01-1.6-.7l-1.9.7-1.4-1.4.7-1.9a5.8 5.8 0 01-.7-1.6L2.5 12v-2l1.9-.8c.2-.6.4-1.1.7-1.6l-.7-1.9 1.4-1.4 1.9.7c.5-.3 1-.5 1.6-.7L10 2.5z" stroke-linejoin="round" />
+            </svg>
+          </button>
+        </div>
+      </header>
+
+      <!-- Active Page Summary Card -->
+      <section class="page-card" aria-label="Current page context">
+        <div class="page-card-body">
+          <div id="page-title" class="page-title">Ready to read this page</div>
+          <div id="page-meta" class="page-meta">Click refresh to index the active tab</div>
+        </div>
+        <button id="btn-refresh" class="refresh-btn" type="button" title="Re-scan active webpage" aria-label="Re-scan active webpage">
+          ↻ Refresh
+        </button>
+      </section>
+
+      <!-- Animated Voice Orb & Controls -->
+      <section class="voice-stage" aria-label="Voice controls">
+        <button id="voice-orb" class="voice-orb idle" type="button" aria-label="Push to talk" title="Click to talk (or hold Space)">
+          <span class="orb-ring"></span>
+          <span class="orb-core">
+            <span class="wave-bar"></span>
+            <span class="wave-bar"></span>
+            <span class="wave-bar"></span>
+          </span>
+        </button>
+        <div class="voice-info">
+          <div class="voice-controls-row">
+            <button id="btn-ptt" class="pill-btn primary" type="button">Talk</button>
+            <button id="btn-continuous" class="pill-btn" type="button" aria-pressed="false" title="Toggle hands-free continuous listening">Hands-free</button>
+            <button id="btn-stop-speak" class="pill-btn danger hidden" type="button" title="Stop speaking immediately">Stop</button>
+          </div>
+          <div id="transcript-bar" class="transcript-bar" aria-live="polite">
+            Tap the orb or ask anything about this page.
+          </div>
+        </div>
+      </section>
+
+      <!-- Quick Action Chips -->
+      <nav class="chips" aria-label="Quick prompts">
+        <button class="chip" type="button" data-prompt="Summarize this page concisely in bullet points.">Summarize</button>
+        <button class="chip" type="button" data-prompt="What are the key points and main takeaways?">Key points</button>
+        <button class="chip" type="button" data-prompt="Explain this page simply as if to a beginner.">Explain simply</button>
+        <button class="chip" type="button" data-action="read-aloud">Read aloud</button>
+      </nav>
+
+      <!-- Chat Messages -->
+      <main id="chat-thread" class="chat-thread" role="log" aria-live="polite" aria-label="Chat conversation"></main>
+
+      <!-- Composer -->
+      <form id="composer" class="composer">
+        <textarea
+          id="prompt-input"
+          rows="1"
+          placeholder="Ask about this page or say a command…"
+          aria-label="Message input"
+        ></textarea>
+        <button id="btn-send" class="send-btn" type="submit" aria-label="Send message" title="Send">
+          <svg viewBox="0 0 20 20" fill="currentColor">
+            <path d="M3.1 2.7a.75.75 0 01.82-.12l13.5 6.75a.75.75 0 010 1.34l-13.5 6.75A.75.75 0 012.88 16.5L4.5 11.25H10a.75.75 0 000-1.5H4.5L2.88 4.5a.75.75 0 01.22-.8z" />
+          </svg>
+        </button>
+      </form>
+    </div>
+
+    <!-- Settings Drawer -->
+    <div id="settings-backdrop" class="drawer-backdrop hidden" aria-hidden="true"></div>
+    <aside id="settings-drawer" class="drawer hidden" aria-label="Settings" aria-modal="true" role="dialog">
+      <div class="drawer-header">
+        <h2>Settings</h2>
+        <button id="btn-close-settings" class="icon-btn" type="button" aria-label="Close settings">×</button>
+      </div>
+      <form id="settings-form" class="drawer-body">
+        <label class="field">
+          <span>Backend URL</span>
+          <input id="set-backend-url" type="url" placeholder="http://localhost:8080" required />
+          <small>Local server or deployed Google Cloud Run URL</small>
+        </label>
+
+        <label class="field">
+          <span>AI Provider</span>
+          <select id="set-provider">
+            <option value="auto">Auto (best available)</option>
+            <option value="gemini">Google Gemini</option>
+            <option value="openai">OpenAI</option>
+            <option value="local">Local Grounded (zero API key)</option>
+          </select>
+        </label>
+
+        <label class="field">
+          <span>API Key (optional BYOK)</span>
+          <input id="set-api-key" type="password" placeholder="Stored locally in browser sync storage" autocomplete="off" />
+          <small>Only sent in request header/body to your configured backend</small>
+        </label>
+
+        <label class="field">
+          <span>Voice (TTS)</span>
+          <select id="set-voice">
+            <option value="">System default</option>
+          </select>
+        </label>
+
+        <label class="field">
+          <span>Speech Rate: <strong id="rate-label">1.0×</strong></span>
+          <input id="set-rate" type="range" min="0.5" max="2" step="0.1" value="1" />
+        </label>
+
+        <label class="toggle-field">
+          <input id="set-auto-speak" type="checkbox" checked />
+          <span>Auto-speak assistant replies</span>
+        </label>
+
+        <label class="field">
+          <span>Theme</span>
+          <select id="set-theme">
+            <option value="dark">Dark</option>
+            <option value="light">Light</option>
+            <option value="system">System</option>
+          </select>
+        </label>
+
+        <div class="drawer-footer">
+          <button class="pill-btn primary full" type="submit">Save Settings</button>
+          <div id="settings-feedback" class="settings-feedback" role="status"></div>
+        </div>
+      </form>
+    </aside>
+
+    <script src="sidepanel.js"></script>
+  </body>
+</html>

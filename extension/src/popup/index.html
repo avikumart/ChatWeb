@@ -1,0 +1,51 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>ChatWeb</title>
+    <link rel="stylesheet" href="popup.css" />
+  </head>
+  <body>
+    <div class="popup">
+      <header class="header">
+        <div class="brand">
+          <img src="icons/icon-32.png" alt="ChatWeb logo" class="logo" />
+          <div>
+            <h1>ChatWeb</h1>
+            <p class="subtitle">Talk to any website</p>
+          </div>
+        </div>
+        <span id="status-pill" class="status offline">
+          <span class="dot"></span>
+          <span id="status-label">Offline</span>
+        </span>
+      </header>
+
+      <div class="actions">
+        <button id="btn-open-panel" class="action-btn primary" type="button">
+          <span class="action-title">Open Side Panel</span>
+          <span class="action-desc">Full voice &amp; grounded chat thread</span>
+        </button>
+
+        <button id="btn-toggle-hud" class="action-btn" type="button">
+          <span class="action-title">
+            Toggle Voice HUD
+            <kbd>Alt+Shift+V</kbd>
+          </span>
+          <span class="action-desc">Show floating pill directly on webpage</span>
+        </button>
+
+        <button id="btn-summarize" class="action-btn" type="button">
+          <span class="action-title">Summarize Current Page</span>
+          <span class="action-desc">Extract &amp; summarize with clickable citations</span>
+        </button>
+      </div>
+
+      <footer class="footer">
+        <span id="backend-label">http://localhost:8080</span>
+      </footer>
+    </div>
+    <script src="popup.js"></script>
+  </body>
+</html>
