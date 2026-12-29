@@ -290,7 +290,10 @@ export function createChatWebServer(options: ServerOptions = {}) {
       features: {
         voiceWs: true,
         urlFetch: true,
-        extensionDownload: fs.existsSync(extensionZipPath),
+        extensionDownload:
+          process.env.VERCEL === "1" ||
+          process.env.EXTENSION_DOWNLOAD_ENABLED === "true" ||
+          fs.existsSync(extensionZipPath),
       },
     };
     res.json(payload);

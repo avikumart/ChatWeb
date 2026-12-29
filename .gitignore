@@ -11,8 +11,10 @@ build/
 coverage/
 *.tsbuildinfo
 
-# Packaged extension artifacts (rebuilt during build/CI/Docker)
+# Packaged extension artifacts (rebuilt during build/CI/Docker/Vercel)
 extension/chatweb-extension.zip
+web/public/downloads/chatweb-extension.zip
+.vercel/
 
 # Environment & secrets
 .env

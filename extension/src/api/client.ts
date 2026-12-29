@@ -333,6 +333,11 @@ export class VoiceSocketClient {
     onClose?: () => void;
     onError?: (err: string) => void;
   };
+  private lastInit: Extract<WsClientMessage, { type: 'init' }> | null = null;
+  private pingTimer: ReturnType<typeof setInterval> | null = null;
+  private reconnectTimer: ReturnType<typeof setTimeout> | null = null;
+  private manualClose = false;
+  private reconnectAttempts = 0;
 
   constructor(
     url: string,
@@ -352,10 +357,31 @@ export class VoiceSocketClient {
       this.handlers.onError?.('WebSocket not available in this environment.');
       return;
     }
-    this.close();
+    this.clearTimers();
+    if (this.ws) {
+      try {
+        this.ws.onclose = null;
+        this.ws.close();
+      } catch {
+        // ignore
+      }
+      this.ws = null;
+    }
+    this.manualClose = false;
     try {
       const ws = new WebSocket(this.url);
-      ws.onopen = () => this.handlers.onOpen?.();
+      ws.onopen = () => {
+        this.reconnectAttempts = 0;
+        this.handlers.onOpen?.();
+        if (this.lastInit) {
+          this.send(this.lastInit);
+        }
+        this.pingTimer = setInterval(() => {
+          if (this.isOpen()) {
+            this.send({ type: 'ping' });
+          }
+        }, 25000);
+      };
       ws.onmessage = (event) => {
         try {
           const parsed = JSON.parse(String(event.data)) as WsServerMessage;
@@ -366,8 +392,16 @@ export class VoiceSocketClient {
       };
       ws.onerror = () => this.handlers.onError?.('Voice WebSocket connection failed.');
       ws.onclose = () => {
+        this.clearTimers();
         this.ws = null;
         this.handlers.onClose?.();
+        if (!this.manualClose && this.reconnectAttempts < 3) {
+          this.reconnectAttempts += 1;
+          const delay = Math.min(1000 * 2 ** (this.reconnectAttempts - 1), 5000);
+          this.reconnectTimer = setTimeout(() => {
+            this.connect();
+          }, delay);
+        }
       };
       this.ws = ws;
     } catch {
@@ -380,12 +414,17 @@ export class VoiceSocketClient {
   }
 
   public send(message: WsClientMessage): boolean {
+    if (message.type === 'init') {
+      this.lastInit = message;
+    }
     if (!this.isOpen() || !this.ws) return false;
     this.ws.send(JSON.stringify(message));
     return true;
   }
 
   public close(): void {
+    this.manualClose = true;
+    this.clearTimers();
     if (this.ws) {
       try {
         this.ws.close();
@@ -393,6 +432,17 @@ export class VoiceSocketClient {
         // ignore
       }
       this.ws = null;
+    }
+  }
+
+  private clearTimers(): void {
+    if (this.pingTimer) {
+      clearInterval(this.pingTimer);
+      this.pingTimer = null;
+    }
+    if (this.reconnectTimer) {
+      clearTimeout(this.reconnectTimer);
+      this.reconnectTimer = null;
     }
   }
 }
