@@ -1,7 +1,4 @@
-import { createChatWebServer } from "./server.js";
-
-const instance = createChatWebServer();
-
-// Export the http.Server so Express routes and ws (/ws/voice) upgrades
-// run natively on Vercel Functions (Fluid Compute).
-export default instance.server;
+// Re-export the Vercel Fluid Compute http.Server entrypoint from server.ts.
+// On Vercel, process.env.VERCEL === "1" initializes a single server instance
+// handling both Express routes and ws (/ws/voice) WebSocket upgrades.
+export { default } from "./server.js";

@@ -902,3 +902,10 @@ if (isDirectEntrypoint()) {
   process.on("SIGINT", shutdown);
   process.on("SIGTERM", shutdown);
 }
+
+const vercelServer =
+  !isDirectEntrypoint() && process.env.VERCEL === "1"
+    ? createChatWebServer().server
+    : undefined;
+
+export default vercelServer;
