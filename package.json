@@ -20,7 +20,14 @@
     "dev:backend": "npm --prefix backend run dev",
     "dev:web": "npm --prefix web run dev",
     "dev": "node -e \"const { spawn } = require('node:child_process'); const procs = [spawn('npm', ['--prefix', 'backend', 'run', 'dev'], { stdio: 'inherit', shell: true }), spawn('npm', ['--prefix', 'web', 'run', 'dev'], { stdio: 'inherit', shell: true })]; const stop = () => { for (const p of procs) p.kill('SIGTERM'); process.exit(0); }; process.on('SIGINT', stop); process.on('SIGTERM', stop);\"",
-    "start": "node backend/dist/server.js"
+    "start": "node backend/dist/server.js",
+    "docker:build": "docker build -t chatweb:local .",
+    "docker:build:backend": "docker build -t chatweb-backend:local --target runtime ./backend",
+    "docker:up": "bash scripts/docker-setup.sh",
+    "docker:backend": "bash scripts/docker-backend.sh install && bash scripts/docker-backend.sh start",
+    "docker:backend:test": "bash scripts/docker-backend.sh test",
+    "docker:down": "docker compose --profile backend-only down",
+    "docker:logs": "docker compose logs -f"
   },
   "license": "MIT"
 }

@@ -202,7 +202,45 @@ Full schemas and event formats: [docs/API_CONTRACT.md](docs/API_CONTRACT.md).
 
 ## Docker & Google Cloud Run Deployment
 
-### Local Docker Build
+### Run with Docker (Full Stack)
+
+Run the entire stack (backend API + `/ws/voice` + built React UI + downloadable MV3 extension ZIP) with no local Node.js required:
+
+```bash
+./scripts/docker-setup.sh
+# or via npm / docker compose:
+npm run docker:up
+docker compose up --build
+```
+
+Useful flags:
+- `./scripts/docker-setup.sh --backend-only` — start only the API + `/ws/voice` container (`--profile backend-only`).
+- `./scripts/docker-setup.sh --extract-ext` — copy the packaged `chatweb-extension.zip` out to `./extension/`.
+- `./scripts/docker-setup.sh --test` — run backend unit & integration tests inside Docker.
+- `./scripts/docker-setup.sh --logs` / `--down` — tail logs or stop the stack.
+
+### Backend-Only Docker Install & Management
+
+Use [`scripts/docker-backend.sh`](scripts/docker-backend.sh) with [`backend/Dockerfile`](backend/Dockerfile) to install, run, inspect, and test the backend API independently:
+
+```bash
+./scripts/docker-backend.sh install   # Bootstrap .env (if missing) & build chatweb-backend:local
+./scripts/docker-backend.sh start     # Start hardened read-only container & wait for /api/health
+./scripts/docker-backend.sh status    # Container status + live /api/health JSON
+./scripts/docker-backend.sh logs      # Follow container logs
+./scripts/docker-backend.sh test      # Run backend test suite inside Docker (--target test)
+./scripts/docker-backend.sh stop      # Stop and remove container (also: restart, clean)
+```
+
+For multi-architecture images (`linux/amd64,linux/arm64`), use `./scripts/docker-buildx.sh [full|backend] [tag]` (set `PUSH=1` to push to a registry).
+
+#### Passing API Keys & Troubleshooting
+- **API keys:** Copy `.env.example` to `.env` (never committed) and set `GEMINI_API_KEY` or `OPENAI_API_KEY`. The scripts mount `.env` at runtime via `--env-file` and never bake keys into image layers.
+- **Docker daemon stopped:** Start Docker Desktop on macOS (`open -a Docker`) or `sudo systemctl start docker` on Linux.
+- **Port `8080` in use:** Override with `PORT=8081 ./scripts/docker-setup.sh` or `PORT=8081 ./scripts/docker-backend.sh start`.
+- **Apple Silicon targeting Cloud Run:** Pass `PLATFORM=linux/amd64 ./scripts/docker-backend.sh install` or use `./scripts/docker-buildx.sh`.
+
+### Local Docker Build (Manual)
 
 ```bash
 docker build -t chatweb:local .
