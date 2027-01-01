@@ -88,19 +88,100 @@ jobs:
         run: npm test
 
   docker:
-    name: Docker Build Validation
+    name: Docker Build & Smoke Test
     runs-on: ubuntu-latest
     needs: [backend, extension, web]
     steps:
       - uses: actions/checkout@v4
 
+      - name: Validate shell scripts & Docker Compose config
+        run: |
+          bash -n scripts/docker-backend.sh scripts/docker-setup.sh scripts/docker-buildx.sh
+          docker compose -f docker-compose.yml config --quiet
+          docker compose -f docker-compose.yml -f docker-compose.dev.yml config --quiet
+
       - uses: docker/setup-buildx-action@v3
 
-      - name: Build multi-stage Docker image
+      - name: Build full-stack Docker image
         uses: docker/build-push-action@v6
         with:
           context: .
           push: false
+          load: true
           tags: chatweb:ci
-          cache-from: type=gha
-          cache-to: type=gha,mode=max
+          cache-from: type=gha,scope=full
+          cache-to: type=gha,mode=max,scope=full
+
+      - name: Run backend Docker tests (--target test)
+        uses: docker/build-push-action@v6
+        with:
+          context: ./backend
+          file: ./backend/Dockerfile
+          target: test
+          push: false
+          tags: chatweb-backend:test-ci
+          cache-from: type=gha,scope=backend-test
+          cache-to: type=gha,mode=max,scope=backend-test
+
+      - name: Build backend-only Docker image
+        uses: docker/build-push-action@v6
+        with:
+          context: ./backend
+          file: ./backend/Dockerfile
+          target: runtime
+          push: false
+          load: true
+          tags: chatweb-backend:ci
+          cache-from: type=gha,scope=backend
+          cache-to: type=gha,mode=max,scope=backend
+
+      - name: Smoke-test full-stack container
+        run: |
+          docker run -d --name chatweb-full-ci -p 8080:8080 \
+            --read-only --tmpfs /tmp --cap-drop ALL --security-opt no-new-privileges:true \
+            chatweb:ci
+          for i in $(seq 1 30); do
+            if curl -fsS http://127.0.0.1:8080/api/health >/dev/null 2>&1; then break; fi
+            sleep 1
+          done
+          HEALTH="$(curl -fsS http://127.0.0.1:8080/api/health)"
+          echo "Health: ${HEALTH}"
+          echo "${HEALTH}" | grep -q '"status":"ok"'
+          echo "${HEALTH}" | grep -q '"aiProvider":"local"'
+          echo "${HEALTH}" | grep -q '"extensionDownload":true'
+          curl -fsS http://127.0.0.1:8080/ | grep -qi 'ChatWeb'
+          curl -fsS http://127.0.0.1:8080/api/samples | grep -q '"samples"'
+          SSRF_CODE="$(curl -s -o /dev/null -w '%{http_code}' -X POST http://127.0.0.1:8080/api/extract-url -H 'Content-Type: application/json' -d '{"url":"http://169.254.169.254/latest/meta-data/"}')"
+          echo "SSRF status: ${SSRF_CODE}"
+          test "${SSRF_CODE}" -eq 400 -o "${SSRF_CODE}" -eq 403
+          curl -fsS -X POST http://127.0.0.1:8080/api/chat -H 'Content-Type: application/json' -d '{"message":"Hello"}' | grep -q '"reply"'
+          curl -fsS -o /tmp/ext.zip -w '%{content_type}' http://127.0.0.1:8080/downloads/chatweb-extension.zip | grep -qi 'zip'
+          unzip -t /tmp/ext.zip
+          docker stop --time 10 chatweb-full-ci && docker rm chatweb-full-ci
+
+      - name: Smoke-test backend-only container
+        run: |
+          docker run -d --name chatweb-backend-ci -p 8081:8080 \
+            --read-only --tmpfs /tmp --cap-drop ALL --security-opt no-new-privileges:true \
+            chatweb-backend:ci
+          for i in $(seq 1 30); do
+            if curl -fsS http://127.0.0.1:8081/api/health >/dev/null 2>&1; then break; fi
+            sleep 1
+          done
+          curl -fsS http://127.0.0.1:8081/api/health | grep -q '"status":"ok"'
+          curl -fsS http://127.0.0.1:8081/api/samples | grep -q '"samples"'
+          SSRF_CODE="$(curl -s -o /dev/null -w '%{http_code}' -X POST http://127.0.0.1:8081/api/extract-url -H 'Content-Type: application/json' -d '{"url":"http://169.254.169.254/"}')"
+          test "${SSRF_CODE}" -eq 400 -o "${SSRF_CODE}" -eq 403
+          curl -fsS -X POST http://127.0.0.1:8081/api/chat -H 'Content-Type: application/json' -d '{"message":"Hello"}' | grep -q '"reply"'
+
+      - name: Show container logs on failure
+        if: failure()
+        run: |
+          docker logs chatweb-full-ci || true
+          docker logs chatweb-backend-ci || true
+
+      - name: Clean up containers
+        if: always()
+        run: |
+          docker rm -f chatweb-full-ci chatweb-backend-ci || true
+          rm -f /tmp/ext.zip

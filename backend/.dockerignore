@@ -1,0 +1,26 @@
+# Version control & editor files
+.git
+.gitignore
+.vscode
+.idea
+.DS_Store
+
+# Environment & secrets
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+
+# Dependencies & build outputs (rebuilt cleanly inside container)
+node_modules
+dist
+dist-tests
+coverage
+*.tsbuildinfo
+*.log
+tmp
+
+# Note: tests/ and tsconfig.test.json are intentionally kept in the build
+# context so `docker build --target test ./backend` can run the suite.
+# They are never copied into the final `runtime` stage.
