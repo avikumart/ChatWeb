@@ -187,15 +187,39 @@ export function retrieveChunks(
 export function splitIntoSentences(text: string): string[] {
   // Temporarily protect decimals (3.5, 96.4), currency (349.00), and common titles/abbreviations
   const protectedDot = "\u0000DOT\u0000";
-  const masked = text
-    .replace(/(\d)\.(\d)/g, `$1${protectedDot}$2`)
-    .replace(/\b(Dr|Prof|Mr|Mrs|Ms|vs|etc|e\.g|i\.e|U\.S|No|Vol|Fig)\./gi, (m) =>
-      m.replace(/\./g, protectedDot)
-    );
+  const results: string[] = [];
 
-  return (masked.match(/[^.!?\n]+[.!?]+(?:\s|$)|[^.!?\n]+/g) ?? [])
-    .map((s) => s.replaceAll(protectedDot, ".").replace(/^•\s*/, "").trim())
-    .filter((s) => s.length >= 15);
+  for (const rawLine of text.split(/\r?\n/)) {
+    const line = rawLine.trim();
+    if (!line || /^```[a-z0-9_+#.-]*$/i.test(line)) continue;
+
+    // Keep table rows (pipe-delimited) intact even when a cell contains sentence punctuation
+    if (line.includes(" | ")) {
+      const cleaned = line.replace(/^•\s*/, "").trim();
+      if (cleaned.length >= 6) results.push(cleaned);
+      continue;
+    }
+
+    // Keep concise structured key-value lines (e.g., "Price: 49 USD", "Rating: 4.8")
+    if (/^[A-Za-z][A-Za-z0-9 _-]{1,30}:\s+\S/.test(line) && line.length <= 260) {
+      if (line.length >= 6) results.push(line);
+      continue;
+    }
+
+    const masked = line
+      .replace(/(\d)\.(\d)/g, `$1${protectedDot}$2`)
+      .replace(/\b(Dr|Prof|Mr|Mrs|Ms|vs|etc|e\.g|i\.e|U\.S|No|Vol|Fig)\./gi, (m) =>
+        m.replace(/\./g, protectedDot)
+      );
+
+    const parts = masked.match(/[^.!?]+[.!?]+(?:\s|$)|[^.!?]+/g) ?? [];
+    for (const part of parts) {
+      const cleaned = part.replaceAll(protectedDot, ".").replace(/^•\s*/, "").trim();
+      if (cleaned.length >= 15) results.push(cleaned);
+    }
+  }
+
+  return results;
 }
 
 export function selectBestQuote(
@@ -203,6 +227,15 @@ export function selectBestQuote(
   query: string,
   maxLength = 240
 ): string {
+  // Preserve formatting/indentation when quoting a fenced code block
+  const trimmedChunk = chunk.text.trim();
+  if (trimmedChunk.startsWith("```")) {
+    const inner = trimmedChunk
+      .replace(/^```[a-z0-9_+#.-]*\n?/i, "")
+      .replace(/\n?```$/, "");
+    return inner.length > maxLength ? `${inner.slice(0, maxLength - 3).trimEnd()}...` : inner;
+  }
+
   const sentences = splitIntoSentences(chunk.text);
   if (!sentences.length) {
     return chunk.text.slice(0, maxLength).trim();

@@ -42,6 +42,9 @@ const MAX_CHUNK_CHARS = 1200;
 const MIN_CHUNK_CHARS = 18;
 const MAX_CHUNKS = 80;
 const MAX_ELEMENTS = 120;
+const MAX_JSON_LD_BYTES = 200_000;
+const MAX_CODE_CHARS = 3_000;
+const MAX_METADATA_VALUE_LEN = 480;
 
 export interface ExtractOptions {
   url?: string;
@@ -51,7 +54,371 @@ export interface ExtractOptions {
 }
 
 function normalizeWhitespace(text: string): string {
-  return text.replace(/\s+/g, ' ').trim();
+  return text.replace(/\u00a0/g, ' ').replace(/\s+/g, ' ').trim();
+}
+
+function normalizeCodeBlock(text: string): string {
+  const normalized = text
+    .replace(/\u00a0/g, ' ')
+    .replace(/\r\n?/g, '\n')
+    .replace(/^\n+|\n+$/g, '');
+  const trimmedEnd = normalized
+    .split('\n')
+    .map((line) => line.replace(/[ \t]+$/g, ''))
+    .join('\n');
+  if (trimmedEnd.length <= MAX_CODE_CHARS) return trimmedEnd;
+  return `${trimmedEnd.slice(0, MAX_CODE_CHARS).trimEnd()}\n// ... truncated`;
+}
+
+function truncateMeta(value: unknown, maxLen = MAX_METADATA_VALUE_LEN): string | undefined {
+  if (typeof value === 'number' || typeof value === 'boolean') {
+    return String(value);
+  }
+  if (typeof value !== 'string') return undefined;
+  const clean = normalizeWhitespace(value);
+  if (!clean) return undefined;
+  return clean.length > maxLen ? `${clean.slice(0, maxLen - 3).trimEnd()}...` : clean;
+}
+
+function asRecord(value: unknown): Record<string, unknown> | undefined {
+  if (value && typeof value === 'object' && !Array.isArray(value)) {
+    return value as Record<string, unknown>;
+  }
+  return undefined;
+}
+
+function pickSchemaType(node: Record<string, unknown>): string | undefined {
+  const raw = node['@type'];
+  if (typeof raw === 'string') return truncateMeta(raw, 80);
+  if (Array.isArray(raw)) {
+    const first = raw.find((item) => typeof item === 'string');
+    return truncateMeta(first, 80);
+  }
+  return undefined;
+}
+
+function formatPersonOrOrg(value: unknown): string | undefined {
+  if (typeof value === 'string') return truncateMeta(value, 140);
+  if (Array.isArray(value)) {
+    const names = value
+      .map((item) => formatPersonOrOrg(item))
+      .filter((s): s is string => Boolean(s));
+    return names.length ? truncateMeta(names.join(', '), 200) : undefined;
+  }
+  const rec = asRecord(value);
+  if (rec) return truncateMeta(rec.name, 140);
+  return undefined;
+}
+
+function formatAvailability(value: unknown): string | undefined {
+  if (typeof value !== 'string') return undefined;
+  const tail = value.replace(/^https?:\/\/schema\.org\//i, '');
+  return truncateMeta(tail.replace(/([a-z])([A-Z])/g, '$1 $2'), 80);
+}
+
+function formatPriceWithCurrency(price: unknown, currency: unknown): string | undefined {
+  const p = truncateMeta(price, 40);
+  if (!p) return undefined;
+  const c = truncateMeta(currency, 16);
+  return c ? `${p} ${c}` : p;
+}
+
+function flattenJsonLdNodes(
+  raw: unknown,
+  out: Record<string, unknown>[] = [],
+  depth = 0
+): Record<string, unknown>[] {
+  if (depth > 4 || out.length >= 25) return out;
+  if (Array.isArray(raw)) {
+    for (const item of raw) {
+      flattenJsonLdNodes(item, out, depth + 1);
+      if (out.length >= 25) break;
+    }
+    return out;
+  }
+  const rec = asRecord(raw);
+  if (!rec) return out;
+  if (Array.isArray(rec['@graph'])) {
+    flattenJsonLdNodes(rec['@graph'], out, depth + 1);
+    return out;
+  }
+  if (rec['@type']) out.push(rec);
+  return out;
+}
+
+function extractStructuredMetadata(doc: Document): {
+  metadata: Record<string, string>;
+  summaryLines: string[];
+} {
+  const metadata: Record<string, string> = {};
+  const summaryLines: string[] = [];
+  const seenLines = new Set<string>();
+  const schemaTypes: string[] = [];
+
+  const addMeta = (key: string, value: string | undefined) => {
+    if (!value || metadata[key]) return;
+    metadata[key] = value;
+  };
+  const addSummary = (label: string, value: string | undefined) => {
+    if (!value) return;
+    const line = `${label}: ${value}`;
+    if (seenLines.has(line)) return;
+    seenLines.add(line);
+    summaryLines.push(line);
+  };
+
+  for (const script of Array.from(doc.querySelectorAll('script'))) {
+    const typeAttr = (script.getAttribute('type') || '').trim();
+    if (!/^application\/ld\+json\b/i.test(typeAttr)) continue;
+    const rawText = script.textContent || '';
+    if (!rawText.trim() || rawText.length > MAX_JSON_LD_BYTES) continue;
+
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(rawText);
+    } catch {
+      continue;
+    }
+
+    for (const node of flattenJsonLdNodes(parsed)) {
+      const schemaType = pickSchemaType(node);
+      if (!schemaType) continue;
+      if (!schemaTypes.includes(schemaType)) schemaTypes.push(schemaType);
+
+      const lower = schemaType.toLowerCase();
+      if (lower.includes('product') || lower.includes('softwareapplication')) {
+        const name = truncateMeta(node.name, 160);
+        const brand = formatPersonOrOrg(node.brand);
+        const sku = truncateMeta(node.sku, 80);
+        addMeta('productName', name);
+        addMeta('brand', brand);
+        addMeta('sku', sku);
+        addSummary('Product', name);
+        addSummary('Brand', brand);
+        addSummary('SKU', sku);
+
+        const rawOffers = Array.isArray(node.offers) ? node.offers[0] : node.offers;
+        const offers = asRecord(rawOffers);
+        if (offers) {
+          const priceVal = offers.price ?? offers.lowPrice;
+          const currencyVal = offers.priceCurrency;
+          const avail = formatAvailability(offers.availability);
+          addMeta('price', truncateMeta(priceVal, 40));
+          addMeta('priceCurrency', truncateMeta(currencyVal, 16));
+          addMeta('availability', avail);
+          addSummary('Price', formatPriceWithCurrency(priceVal, currencyVal));
+          addSummary('Availability', avail);
+        }
+
+        const aggRating = asRecord(node.aggregateRating);
+        if (aggRating) {
+          const rating = truncateMeta(aggRating.ratingValue, 20);
+          const count = truncateMeta(aggRating.reviewCount ?? aggRating.ratingCount, 20);
+          addMeta('rating', rating);
+          addMeta('reviewCount', count);
+          if (rating) addSummary('Rating', count ? `${rating} (${count} reviews)` : rating);
+        }
+      } else if (
+        lower.includes('article') ||
+        lower.includes('blogposting') ||
+        lower.includes('scholarly')
+      ) {
+        const headline = truncateMeta(node.headline ?? node.name, 200);
+        const author = formatPersonOrOrg(node.author);
+        const datePublished = truncateMeta(node.datePublished, 60);
+        const dateModified = truncateMeta(node.dateModified, 60);
+        const publisher = formatPersonOrOrg(node.publisher);
+        addMeta('headline', headline);
+        addMeta('author', author);
+        addMeta('datePublished', datePublished);
+        addMeta('dateModified', dateModified);
+        addMeta('publisher', publisher);
+        addSummary('Headline', headline);
+        addSummary('Author', author);
+        addSummary('Published', datePublished);
+        addSummary('Updated', dateModified);
+        addSummary('Publisher', publisher);
+      } else if (lower.includes('recipe')) {
+        const name = truncateMeta(node.name, 160);
+        const prepTime = truncateMeta(node.prepTime, 40);
+        const cookTime = truncateMeta(node.cookTime, 40);
+        const totalTime = truncateMeta(node.totalTime, 40);
+        const recipeYield = truncateMeta(
+          Array.isArray(node.recipeYield) ? node.recipeYield[0] : node.recipeYield,
+          60
+        );
+        addMeta('prepTime', prepTime);
+        addMeta('cookTime', cookTime);
+        addMeta('totalTime', totalTime);
+        addMeta('recipeYield', recipeYield);
+        addSummary('Recipe', name);
+        addSummary('Prep time', prepTime);
+        addSummary('Cook time', cookTime);
+        addSummary('Total time', totalTime);
+        addSummary('Yield', recipeYield);
+        if (Array.isArray(node.recipeIngredient)) {
+          const ingredients = node.recipeIngredient
+            .map((i) => truncateMeta(i, 80))
+            .filter((s): s is string => Boolean(s))
+            .slice(0, 12);
+          if (ingredients.length) {
+            const joined = truncateMeta(ingredients.join(', '), MAX_METADATA_VALUE_LEN);
+            addMeta('ingredients', joined);
+            addSummary('Ingredients', joined);
+          }
+        }
+      } else if (lower.includes('event')) {
+        const name = truncateMeta(node.name, 160);
+        const startDate = truncateMeta(node.startDate, 60);
+        const endDate = truncateMeta(node.endDate, 60);
+        const locRec = asRecord(node.location);
+        const location = locRec ? truncateMeta(locRec.name, 160) : truncateMeta(node.location, 160);
+        addMeta('startDate', startDate);
+        addMeta('endDate', endDate);
+        addMeta('location', location);
+        addSummary('Event', name);
+        addSummary('Start date', startDate);
+        addSummary('End date', endDate);
+        addSummary('Location', location);
+        const rawOffers = Array.isArray(node.offers) ? node.offers[0] : node.offers;
+        const offers = asRecord(rawOffers);
+        if (offers) {
+          addMeta('price', truncateMeta(offers.price, 40));
+          addMeta('priceCurrency', truncateMeta(offers.priceCurrency, 16));
+          addSummary('Price', formatPriceWithCurrency(offers.price, offers.priceCurrency));
+        }
+      } else if (lower.includes('jobposting')) {
+        const title = truncateMeta(node.title ?? node.name, 160);
+        const org = formatPersonOrOrg(node.hiringOrganization);
+        const employmentType = truncateMeta(
+          Array.isArray(node.employmentType) ? node.employmentType.join(', ') : node.employmentType,
+          80
+        );
+        addMeta('hiringOrganization', org);
+        addMeta('employmentType', employmentType);
+        addSummary('Role', title);
+        addSummary('Organization', org);
+        addSummary('Employment type', employmentType);
+      } else if (lower.includes('faqpage') && Array.isArray(node.mainEntity)) {
+        for (const item of node.mainEntity.slice(0, 8)) {
+          const qRec = asRecord(item);
+          const ansRec = asRecord(qRec?.acceptedAnswer);
+          const q = truncateMeta(qRec?.name, 160);
+          const a = truncateMeta(ansRec?.text, 240);
+          if (q && a) addSummary(`FAQ: ${q}`, a);
+        }
+      }
+    }
+  }
+
+  if (schemaTypes.length) {
+    metadata.schemaType = truncateMeta(schemaTypes.join(', '), 160)!;
+  }
+
+  return { metadata, summaryLines: summaryLines.slice(0, 20) };
+}
+
+function detectCodeLanguage(preEl: Element): string | undefined {
+  const codeEl = preEl.querySelector('code');
+  const candidates = [
+    codeEl?.getAttribute('class'),
+    preEl.getAttribute('class'),
+    codeEl?.getAttribute('data-language'),
+    preEl.getAttribute('data-language'),
+    preEl.getAttribute('data-lang'),
+  ];
+  for (const raw of candidates) {
+    if (!raw) continue;
+    const match = /(?:^|\s)(?:language|lang)-([a-z0-9_+#.-]+)/i.exec(raw);
+    if (match) return match[1].toLowerCase();
+    if (/^[a-z0-9_+#.-]{1,24}$/i.test(raw.trim())) {
+      return raw.trim().toLowerCase();
+    }
+  }
+  return undefined;
+}
+
+function serializeTableElement(tableEl: Element): { caption?: string; rows: string[] } {
+  const captionEl = tableEl.querySelector('caption');
+  const caption = captionEl ? normalizeWhitespace(captionEl.textContent || '') || undefined : undefined;
+
+  const trNodes = Array.from(tableEl.querySelectorAll('tr')).filter(
+    (tr) => tr.closest('table') === tableEl
+  );
+  if (!trNodes.length) return { caption, rows: [] };
+
+  const extractRowCells = (tr: Element): { text: string; isHeader: boolean }[] =>
+    Array.from(tr.children)
+      .filter((c) => c.tagName.toUpperCase() === 'TH' || c.tagName.toUpperCase() === 'TD')
+      .map((cell) => ({
+        text: getDirectCleanText(cell),
+        isHeader: cell.tagName.toUpperCase() === 'TH',
+      }));
+
+  const parsedRows = trNodes
+    .map(extractRowCells)
+    .filter((cells) => cells.some((c) => c.text.length > 0));
+  if (!parsedRows.length) return { caption, rows: [] };
+
+  const theadRow = Array.from(tableEl.querySelectorAll('thead tr')).find(
+    (tr) => tr.closest('table') === tableEl
+  );
+
+  let headers: string[] = [];
+  let bodyRows = parsedRows;
+
+  if (theadRow) {
+    const candidate = extractRowCells(theadRow).map((c) => c.text);
+    if (candidate.some(Boolean)) {
+      headers = candidate;
+      const firstHeaderKey = candidate.join('|');
+      bodyRows = parsedRows.filter(
+        (row, idx) => !(idx === 0 && row.map((c) => c.text).join('|') === firstHeaderKey)
+      );
+    }
+  } else if (parsedRows.length > 1 && parsedRows[0].every((c) => c.isHeader)) {
+    headers = parsedRows[0].map((c) => c.text);
+    bodyRows = parsedRows.slice(1);
+  }
+
+  const rows: string[] = [];
+  if (bodyRows.length === 0 && headers.length > 0) {
+    rows.push(headers.filter(Boolean).join(' | '));
+    return { caption, rows };
+  }
+
+  for (const row of bodyRows) {
+    const pairs: string[] = [];
+    for (let i = 0; i < row.length; i += 1) {
+      const value = row[i].text;
+      if (!value) continue;
+      const header = headers[i]?.trim();
+      pairs.push(header && header !== value ? `${header}: ${value}` : value);
+    }
+    if (pairs.length) rows.push(pairs.join(' | '));
+  }
+
+  return { caption, rows };
+}
+
+function splitTableRowsIntoParts(rows: string[], maxLen: number, caption?: string): string[] {
+  const parts: string[] = [];
+  let buf: string[] = [];
+  let len = caption ? caption.length + 1 : 0;
+
+  for (const row of rows) {
+    if (buf.length > 0 && len + row.length + 1 > maxLen) {
+      parts.push(caption ? `${caption}\n${buf.join('\n')}` : buf.join('\n'));
+      buf = [];
+      len = caption ? caption.length + 1 : 0;
+    }
+    buf.push(row);
+    len += row.length + 1;
+  }
+  if (buf.length) {
+    parts.push(caption ? `${caption}\n${buf.join('\n')}` : buf.join('\n'));
+  }
+  return parts;
 }
 
 function isHiddenElement(el: Element): boolean {
@@ -279,6 +646,9 @@ export function extractPageContext(
     doc.defaultView?.getSelection?.()?.toString?.() || ''
   );
 
+  // Parse JSON-LD / Schema.org metadata before walk() skips <script> nodes
+  const structuredData = extractStructuredMetadata(doc);
+
   const root = findContentRoot(doc);
   const chunks: PageChunk[] = [];
   let chunkSeq = 0;
@@ -324,6 +694,20 @@ export function extractPageContext(
     currentLen = 0;
   };
 
+  const pushStandaloneChunk = (text: string, selector: string) => {
+    if (chunks.length >= maxChunks || !text.trim()) return;
+    chunkSeq += 1;
+    chunks.push({
+      id: `chunk-${chunkSeq}`,
+      heading: currentHeading,
+      level: currentLevel,
+      text,
+      selector,
+      index: chunks.length,
+      wordCount: countWords(text),
+    });
+  };
+
   const walk = (el: Element) => {
     if (chunks.length >= maxChunks) return;
     if (shouldSkipSubtree(el)) return;
@@ -337,6 +721,34 @@ export function extractPageContext(
         currentHeading = headingText;
         currentLevel = Number(tag.slice(1));
         currentSelector = assignSelector(el, nextChunkDomId(), tagDom);
+      }
+      return;
+    }
+
+    if (tag === 'TABLE') {
+      // Skip outer layout table containing inner tables
+      if (el.querySelector('table')) {
+        for (const child of Array.from(el.children)) walk(child);
+        return;
+      }
+      const { caption, rows } = serializeTableElement(el);
+      if (rows.length > 0) {
+        flushChunk();
+        const tableSelector = assignSelector(el, nextChunkDomId(), tagDom);
+        for (const part of splitTableRowsIntoParts(rows, MAX_CHUNK_CHARS, caption)) {
+          pushStandaloneChunk(part, tableSelector);
+        }
+      }
+      return;
+    }
+
+    if (tag === 'PRE') {
+      const rawCode = normalizeCodeBlock(el.textContent || '');
+      if (rawCode) {
+        flushChunk();
+        const preSelector = assignSelector(el, nextChunkDomId(), tagDom);
+        const lang = detectCodeLanguage(el) || '';
+        pushStandaloneChunk(`\`\`\`${lang}\n${rawCode}\n\`\`\``, preSelector);
       }
       return;
     }
@@ -385,6 +797,22 @@ export function extractPageContext(
 
   walk(root);
   flushChunk();
+
+  // Append JSON-LD structured summary chunk when extracted
+  if (structuredData.summaryLines.length > 0 && chunks.length < maxChunks) {
+    chunkSeq += 1;
+    const summaryText = structuredData.summaryLines.join('\n');
+    const rootSelector = assignSelector(root, nextChunkDomId(), tagDom);
+    chunks.push({
+      id: `chunk-${chunkSeq}`,
+      heading: 'Structured Details',
+      level: 2,
+      text: summaryText,
+      selector: rootSelector,
+      index: chunks.length,
+      wordCount: countWords(summaryText),
+    });
+  }
 
   // Fallback: if nothing extracted from root (e.g., unusual markup), grab body text
   if (chunks.length === 0 && doc.body) {
@@ -477,6 +905,7 @@ export function extractPageContext(
   const wordCount = chunks.reduce((sum, chunk) => sum + chunk.wordCount, 0);
   const metadata: Record<string, string> = {
     wordCount: String(wordCount),
+    ...structuredData.metadata,
   };
   if (selection) {
     metadata.selection = selection;
