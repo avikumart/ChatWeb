@@ -45,9 +45,425 @@ const HEADING_TAGS = new Set(["h1", "h2", "h3", "h4", "h5", "h6"]);
 const MAX_CHUNK_WORDS = 220;
 const MAX_CHUNKS = 80;
 const MAX_ELEMENTS = 160;
+const MAX_JSON_LD_BYTES = 200_000;
+const MAX_CODE_CHARS = 3_000;
+const MAX_METADATA_VALUE_LEN = 480;
 
 function normalizeWhitespace(text: string): string {
   return text.replace(/\u00a0/g, " ").replace(/\s+/g, " ").trim();
+}
+
+function normalizeCodeBlock(text: string): string {
+  const normalized = text
+    .replace(/\u00a0/g, " ")
+    .replace(/\r\n?/g, "\n")
+    .replace(/^\n+|\n+$/g, "");
+  const trimmedEnd = normalized
+    .split("\n")
+    .map((line) => line.replace(/[ \t]+$/g, ""))
+    .join("\n");
+  if (trimmedEnd.length <= MAX_CODE_CHARS) return trimmedEnd;
+  return `${trimmedEnd.slice(0, MAX_CODE_CHARS).trimEnd()}\n// ... truncated`;
+}
+
+function preserveStructuredWhitespace(text: string): string {
+  const trimmed = text.replace(/\u00a0/g, " ").replace(/\r\n?/g, "\n").trim();
+  if (!trimmed) return "";
+  if (trimmed.includes("```")) {
+    return trimmed
+      .split(/(```[\s\S]*?```)/g)
+      .map((part) => {
+        if (part.startsWith("```") && part.endsWith("```")) {
+          return part.trim();
+        }
+        return part
+          .split("\n")
+          .map((line) => normalizeWhitespace(line))
+          .filter(Boolean)
+          .join("\n");
+      })
+      .filter(Boolean)
+      .join("\n");
+  }
+  if (trimmed.includes(" | ") && trimmed.includes("\n")) {
+    return trimmed
+      .split("\n")
+      .map((line) => normalizeWhitespace(line))
+      .filter(Boolean)
+      .join("\n");
+  }
+  return normalizeWhitespace(trimmed);
+}
+
+function truncateMeta(value: unknown, maxLen = MAX_METADATA_VALUE_LEN): string | undefined {
+  if (typeof value === "number" || typeof value === "boolean") {
+    return String(value);
+  }
+  if (typeof value !== "string") return undefined;
+  const clean = normalizeWhitespace(value);
+  if (!clean) return undefined;
+  return clean.length > maxLen ? `${clean.slice(0, maxLen - 3).trimEnd()}...` : clean;
+}
+
+function asRecord(value: unknown): Record<string, unknown> | undefined {
+  if (value && typeof value === "object" && !Array.isArray(value)) {
+    return value as Record<string, unknown>;
+  }
+  return undefined;
+}
+
+function pickSchemaType(node: Record<string, unknown>): string | undefined {
+  const raw = node["@type"];
+  if (typeof raw === "string") return truncateMeta(raw, 80);
+  if (Array.isArray(raw)) {
+    const first = raw.find((item) => typeof item === "string");
+    return truncateMeta(first, 80);
+  }
+  return undefined;
+}
+
+function formatPersonOrOrg(value: unknown): string | undefined {
+  if (typeof value === "string") return truncateMeta(value, 140);
+  if (Array.isArray(value)) {
+    const names = value
+      .map((item) => formatPersonOrOrg(item))
+      .filter((s): s is string => Boolean(s));
+    return names.length ? truncateMeta(names.join(", "), 200) : undefined;
+  }
+  const rec = asRecord(value);
+  if (rec) return truncateMeta(rec.name, 140);
+  return undefined;
+}
+
+function formatAvailability(value: unknown): string | undefined {
+  if (typeof value !== "string") return undefined;
+  const tail = value.replace(/^https?:\/\/schema\.org\//i, "");
+  const spaced = tail.replace(/([a-z])([A-Z])/g, "$1 $2");
+  return truncateMeta(spaced, 80);
+}
+
+function formatPriceWithCurrency(price: unknown, currency: unknown): string | undefined {
+  const p = truncateMeta(price, 40);
+  if (!p) return undefined;
+  const c = truncateMeta(currency, 16);
+  return c ? `${p} ${c}` : p;
+}
+
+function flattenJsonLdNodes(raw: unknown, out: Record<string, unknown>[] = [], depth = 0): Record<string, unknown>[] {
+  if (depth > 4 || out.length >= 25) return out;
+  if (Array.isArray(raw)) {
+    for (const item of raw) {
+      flattenJsonLdNodes(item, out, depth + 1);
+      if (out.length >= 25) break;
+    }
+    return out;
+  }
+  const rec = asRecord(raw);
+  if (!rec) return out;
+  if (Array.isArray(rec["@graph"])) {
+    flattenJsonLdNodes(rec["@graph"], out, depth + 1);
+    return out;
+  }
+  if (rec["@type"]) {
+    out.push(rec);
+  }
+  return out;
+}
+
+interface StructuredDataResult {
+  metadata: Record<string, string>;
+  summaryLines: string[];
+}
+
+function extractStructuredMetadata($: cheerio.CheerioAPI): StructuredDataResult {
+  const metadata: Record<string, string> = {};
+  const summaryLines: string[] = [];
+  const seenLines = new Set<string>();
+  const schemaTypes: string[] = [];
+
+  const addMeta = (key: string, value: string | undefined) => {
+    if (!value || metadata[key]) return;
+    metadata[key] = value;
+  };
+  const addSummary = (label: string, value: string | undefined) => {
+    if (!value) return;
+    const line = `${label}: ${value}`;
+    if (seenLines.has(line)) return;
+    seenLines.add(line);
+    summaryLines.push(line);
+  };
+
+  $("script").each((_, el) => {
+    const typeAttr = ($(el).attr("type") ?? "").trim();
+    if (!/^application\/ld\+json\b/i.test(typeAttr)) return;
+    const rawText = $(el).contents().text() || $(el).text() || "";
+    if (!rawText.trim() || rawText.length > MAX_JSON_LD_BYTES) return;
+
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(rawText);
+    } catch {
+      return;
+    }
+
+    const nodes = flattenJsonLdNodes(parsed);
+    for (const node of nodes) {
+      const schemaType = pickSchemaType(node);
+      if (!schemaType) continue;
+      if (!schemaTypes.includes(schemaType)) {
+        schemaTypes.push(schemaType);
+      }
+
+      const lower = schemaType.toLowerCase();
+
+      if (lower.includes("product") || lower.includes("softwareapplication")) {
+        const name = truncateMeta(node.name, 160);
+        const brand = formatPersonOrOrg(node.brand);
+        const sku = truncateMeta(node.sku, 80);
+        addMeta("productName", name);
+        addMeta("brand", brand);
+        addMeta("sku", sku);
+        addSummary("Product", name);
+        addSummary("Brand", brand);
+        addSummary("SKU", sku);
+
+        const rawOffers = Array.isArray(node.offers) ? node.offers[0] : node.offers;
+        const offers = asRecord(rawOffers);
+        if (offers) {
+          const priceVal = offers.price ?? offers.lowPrice;
+          const currencyVal = offers.priceCurrency;
+          const formattedPrice = formatPriceWithCurrency(priceVal, currencyVal);
+          const avail = formatAvailability(offers.availability);
+          addMeta("price", truncateMeta(priceVal, 40));
+          addMeta("priceCurrency", truncateMeta(currencyVal, 16));
+          addMeta("availability", avail);
+          addSummary("Price", formattedPrice);
+          addSummary("Availability", avail);
+        }
+
+        const aggRating = asRecord(node.aggregateRating);
+        if (aggRating) {
+          const rating = truncateMeta(aggRating.ratingValue, 20);
+          const count = truncateMeta(aggRating.reviewCount ?? aggRating.ratingCount, 20);
+          addMeta("rating", rating);
+          addMeta("reviewCount", count);
+          if (rating) {
+            addSummary("Rating", count ? `${rating} (${count} reviews)` : rating);
+          }
+        }
+      } else if (
+        lower.includes("article") ||
+        lower.includes("blogposting") ||
+        lower.includes("scholarly")
+      ) {
+        const headline = truncateMeta(node.headline ?? node.name, 200);
+        const author = formatPersonOrOrg(node.author);
+        const datePublished = truncateMeta(node.datePublished, 60);
+        const dateModified = truncateMeta(node.dateModified, 60);
+        const publisher = formatPersonOrOrg(node.publisher);
+        addMeta("headline", headline);
+        addMeta("author", author);
+        addMeta("datePublished", datePublished);
+        addMeta("dateModified", dateModified);
+        addMeta("publisher", publisher);
+        addSummary("Headline", headline);
+        addSummary("Author", author);
+        addSummary("Published", datePublished);
+        addSummary("Updated", dateModified);
+        addSummary("Publisher", publisher);
+      } else if (lower.includes("recipe")) {
+        const name = truncateMeta(node.name, 160);
+        const prepTime = truncateMeta(node.prepTime, 40);
+        const cookTime = truncateMeta(node.cookTime, 40);
+        const totalTime = truncateMeta(node.totalTime, 40);
+        const recipeYield = truncateMeta(
+          Array.isArray(node.recipeYield) ? node.recipeYield[0] : node.recipeYield,
+          60
+        );
+        addMeta("prepTime", prepTime);
+        addMeta("cookTime", cookTime);
+        addMeta("totalTime", totalTime);
+        addMeta("recipeYield", recipeYield);
+        addSummary("Recipe", name);
+        addSummary("Prep time", prepTime);
+        addSummary("Cook time", cookTime);
+        addSummary("Total time", totalTime);
+        addSummary("Yield", recipeYield);
+        if (Array.isArray(node.recipeIngredient)) {
+          const ingredients = node.recipeIngredient
+            .map((i) => truncateMeta(i, 80))
+            .filter((s): s is string => Boolean(s))
+            .slice(0, 12);
+          if (ingredients.length) {
+            const joined = truncateMeta(ingredients.join(", "), MAX_METADATA_VALUE_LEN);
+            addMeta("ingredients", joined);
+            addSummary("Ingredients", joined);
+          }
+        }
+        const aggRating = asRecord(node.aggregateRating);
+        if (aggRating) {
+          const rating = truncateMeta(aggRating.ratingValue, 20);
+          addMeta("rating", rating);
+          addSummary("Rating", rating);
+        }
+      } else if (lower.includes("event")) {
+        const name = truncateMeta(node.name, 160);
+        const startDate = truncateMeta(node.startDate, 60);
+        const endDate = truncateMeta(node.endDate, 60);
+        const locRec = asRecord(node.location);
+        const location = locRec ? truncateMeta(locRec.name, 160) : truncateMeta(node.location, 160);
+        addMeta("startDate", startDate);
+        addMeta("endDate", endDate);
+        addMeta("location", location);
+        addSummary("Event", name);
+        addSummary("Start date", startDate);
+        addSummary("End date", endDate);
+        addSummary("Location", location);
+        const rawOffers = Array.isArray(node.offers) ? node.offers[0] : node.offers;
+        const offers = asRecord(rawOffers);
+        if (offers) {
+          const formattedPrice = formatPriceWithCurrency(offers.price, offers.priceCurrency);
+          addMeta("price", truncateMeta(offers.price, 40));
+          addMeta("priceCurrency", truncateMeta(offers.priceCurrency, 16));
+          addSummary("Price", formattedPrice);
+        }
+      } else if (lower.includes("jobposting")) {
+        const title = truncateMeta(node.title ?? node.name, 160);
+        const org = formatPersonOrOrg(node.hiringOrganization);
+        const employmentType = truncateMeta(
+          Array.isArray(node.employmentType) ? node.employmentType.join(", ") : node.employmentType,
+          80
+        );
+        addMeta("hiringOrganization", org);
+        addMeta("employmentType", employmentType);
+        addSummary("Role", title);
+        addSummary("Organization", org);
+        addSummary("Employment type", employmentType);
+      } else if (lower.includes("faqpage") && Array.isArray(node.mainEntity)) {
+        for (const item of node.mainEntity.slice(0, 8)) {
+          const qRec = asRecord(item);
+          const ansRec = asRecord(qRec?.acceptedAnswer);
+          const q = truncateMeta(qRec?.name, 160);
+          const a = truncateMeta(ansRec?.text, 240);
+          if (q && a) {
+            addSummary(`FAQ: ${q}`, a);
+          }
+        }
+      }
+    }
+  });
+
+  if (schemaTypes.length) {
+    metadata.schemaType = truncateMeta(schemaTypes.join(", "), 160)!;
+  }
+
+  return { metadata, summaryLines: summaryLines.slice(0, 20) };
+}
+
+function detectCodeLanguage($: cheerio.CheerioAPI, preEl: Element): string | undefined {
+  const codeEl = $(preEl).find("code").first();
+  const candidates = [
+    codeEl.length ? codeEl.attr("class") : undefined,
+    $(preEl).attr("class"),
+    codeEl.length ? codeEl.attr("data-language") : undefined,
+    $(preEl).attr("data-language"),
+    $(preEl).attr("data-lang"),
+  ];
+  for (const raw of candidates) {
+    if (!raw) continue;
+    const match = /(?:^|\s)(?:language|lang)-([a-z0-9_+#.-]+)/i.exec(raw);
+    if (match) return match[1].toLowerCase();
+    if (/^[a-z0-9_+#.-]{1,24}$/i.test(raw.trim())) {
+      return raw.trim().toLowerCase();
+    }
+  }
+  return undefined;
+}
+
+function serializeTable($: cheerio.CheerioAPI, tableEl: Element): { caption?: string; rows: string[] } {
+  const $table = $(tableEl);
+  const caption = normalizeWhitespace($table.find("caption").first().text()) || undefined;
+
+  const trNodes = $table.find("tr").toArray().filter((tr) => $(tr).closest("table")[0] === tableEl);
+  if (!trNodes.length) return { caption, rows: [] };
+
+  const extractRowCells = (tr: Element): { text: string; isHeader: boolean }[] =>
+    $(tr)
+      .children("th, td")
+      .toArray()
+      .map((cell) => ({
+        text: normalizeWhitespace($(cell).text()),
+        isHeader: cell.tagName.toLowerCase() === "th",
+      }));
+
+  const parsedRows = trNodes
+    .map(extractRowCells)
+    .filter((cells) => cells.some((c) => c.text.length > 0));
+
+  if (!parsedRows.length) return { caption, rows: [] };
+
+  const theadRow = $table
+    .find("thead tr")
+    .toArray()
+    .find((tr) => $(tr).closest("table")[0] === tableEl);
+
+  let headers: string[] = [];
+  let bodyRows = parsedRows;
+
+  if (theadRow) {
+    const candidate = extractRowCells(theadRow).map((c) => c.text);
+    if (candidate.some(Boolean)) {
+      headers = candidate;
+      const firstHeaderKey = candidate.join("|");
+      bodyRows = parsedRows.filter((row, idx) => !(idx === 0 && row.map((c) => c.text).join("|") === firstHeaderKey));
+    }
+  } else if (parsedRows.length > 1 && parsedRows[0].every((c) => c.isHeader)) {
+    headers = parsedRows[0].map((c) => c.text);
+    bodyRows = parsedRows.slice(1);
+  }
+
+  const rows: string[] = [];
+  if (bodyRows.length === 0 && headers.length > 0) {
+    rows.push(headers.filter(Boolean).join(" | "));
+    return { caption, rows };
+  }
+
+  for (const row of bodyRows) {
+    const pairs: string[] = [];
+    for (let i = 0; i < row.length; i += 1) {
+      const value = row[i].text;
+      if (!value) continue;
+      const header = headers[i]?.trim();
+      pairs.push(header && header !== value ? `${header}: ${value}` : value);
+    }
+    if (pairs.length) {
+      rows.push(pairs.join(" | "));
+    }
+  }
+
+  return { caption, rows };
+}
+
+function splitTableRowsIntoParts(rows: string[], maxWords: number, caption?: string): string[] {
+  const parts: string[] = [];
+  let buffer: string[] = [];
+  let wordTotal = 0;
+  const captionWords = caption ? countWords(caption) : 0;
+
+  for (const row of rows) {
+    const rw = countWords(row);
+    if (buffer.length > 0 && wordTotal + rw + captionWords > maxWords) {
+      parts.push(caption ? `${caption}\n${buffer.join("\n")}` : buffer.join("\n"));
+      buffer = [];
+      wordTotal = 0;
+    }
+    buffer.push(row);
+    wordTotal += rw;
+  }
+  if (buffer.length) {
+    parts.push(caption ? `${caption}\n${buffer.join("\n")}` : buffer.join("\n"));
+  }
+  return parts;
 }
 
 function countWords(text: string): number {
@@ -166,6 +582,14 @@ export function extractFromHtml(html: string, options: ExtractHtmlOptions): Page
   const siteName = normalizeWhitespace($("meta[property='og:site_name']").attr("content") ?? "");
   if (siteName) metadata.siteName = siteName;
 
+  // Parse JSON-LD / Schema.org metadata before stripping <script> tags
+  const structuredData = extractStructuredMetadata($);
+  for (const [key, value] of Object.entries(structuredData.metadata)) {
+    if (!metadata[key]) {
+      metadata[key] = value;
+    }
+  }
+
   // Strip noise nodes globally before extraction
   $(NOISE_SELECTORS.join(",")).remove();
   $("*").each((_, el) => {
@@ -244,8 +668,23 @@ export function extractFromHtml(html: string, options: ExtractHtmlOptions): Page
     currentElementIds = [];
   };
 
+  const pushStandaloneChunk = (text: string, selector: string, elementId?: string) => {
+    if (chunks.length >= MAX_CHUNKS || !text.trim()) return;
+    const chunkId = `cw-chunk-${chunkCounter++}`;
+    chunks.push({
+      id: chunkId,
+      heading: currentHeading,
+      level: currentLevel,
+      text,
+      selector,
+      index: chunks.length,
+      wordCount: countWords(text),
+      elementIds: elementId ? [elementId] : undefined,
+    });
+  };
+
   const tagNodes = root
-    .find("h1, h2, h3, h4, h5, h6, p, li, blockquote, pre, td, th, dd, dt, figcaption, a[href], button, [role='button'], input, textarea, select")
+    .find("h1, h2, h3, h4, h5, h6, table, pre, p, li, blockquote, dd, dt, figcaption, a[href], button, [role='button'], input, textarea, select")
     .toArray();
 
   const seenTextPerParent = new Set<string>();
@@ -254,6 +693,16 @@ export function extractFromHtml(html: string, options: ExtractHtmlOptions): Page
     const el = node as Element;
     const tag = el.tagName.toLowerCase();
     const $el = $(el);
+
+    // Skip non-interactive elements nested inside an already-handled <table> or <pre>
+    const isInteractiveTag =
+      tag === "a" || tag === "button" || tag === "input" || tag === "textarea" || tag === "select" || $el.attr("role") === "button";
+    if (!isInteractiveTag && tag !== "table" && $el.parents("table").length > 0) {
+      continue;
+    }
+    if (tag !== "pre" && $el.parents("pre").length > 0) {
+      continue;
+    }
 
     // Headings start a new logical chunk
     if (HEADING_TAGS.has(tag)) {
@@ -276,6 +725,35 @@ export function extractFromHtml(html: string, options: ExtractHtmlOptions): Page
       currentLevel = level;
       currentSelector = selector;
       if (elementId) currentElementIds.push(elementId);
+      continue;
+    }
+
+    // Row-aware table extraction
+    if (tag === "table") {
+      // Skip outer layout table when it contains inner tables
+      if ($el.find("table").length > 0) continue;
+      const { caption, rows } = serializeTable($, el);
+      if (!rows.length) continue;
+
+      flushChunk();
+      const selector = getSelectorForElement($, el, `cw-tbl-${chunkCounter}`);
+      const parts = splitTableRowsIntoParts(rows, MAX_CHUNK_WORDS, caption);
+      for (const part of parts) {
+        pushStandaloneChunk(part, selector);
+      }
+      continue;
+    }
+
+    // Preserve indentation, newlines, and language hint for <pre> code blocks
+    if (tag === "pre") {
+      const rawCode = normalizeCodeBlock($el.text());
+      if (!rawCode) continue;
+
+      flushChunk();
+      const selector = getSelectorForElement($, el, `cw-pre-${chunkCounter}`);
+      const lang = detectCodeLanguage($, el) ?? "";
+      const fenced = `\`\`\`${lang}\n${rawCode}\n\`\`\``;
+      pushStandaloneChunk(fenced, selector);
       continue;
     }
 
@@ -382,6 +860,29 @@ export function extractFromHtml(html: string, options: ExtractHtmlOptions): Page
   }
 
   flushChunk();
+
+  // Append JSON-LD structured summary chunk when extracted
+  if (structuredData.summaryLines.length && chunks.length < MAX_CHUNKS) {
+    const rootSelector =
+      root.attr("id") && /^[a-zA-Z][\w-]*$/.test(root.attr("id")!.trim())
+        ? `#${root.attr("id")!.trim()}`
+        : root.is("main")
+          ? "main"
+          : root.is("article")
+            ? "article"
+            : "body";
+    const summaryText = structuredData.summaryLines.join("\n");
+    const chunkId = `cw-chunk-${chunkCounter++}`;
+    chunks.push({
+      id: chunkId,
+      heading: "Structured Details",
+      level: 2,
+      text: summaryText,
+      selector: rootSelector,
+      index: chunks.length,
+      wordCount: countWords(summaryText),
+    });
+  }
 
   // Fallback if page had text inside plain <div> elements without semantic block tags
   if (!chunks.length) {
@@ -523,7 +1024,7 @@ export function normalizePageContext(input: Partial<PageContext>): PageContext {
   if (Array.isArray(input.chunks) && input.chunks.length > 0) {
     const chunks: PageChunk[] = input.chunks.slice(0, MAX_CHUNKS).map((chunk, idx) => {
       const id = chunk.id || `cw-chunk-${idx}`;
-      const text = normalizeWhitespace(chunk.text ?? "");
+      const text = preserveStructuredWhitespace(chunk.text ?? "");
       return {
         id,
         heading: chunk.heading ? normalizeWhitespace(chunk.heading) : undefined,

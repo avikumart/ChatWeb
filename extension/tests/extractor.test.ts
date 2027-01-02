@@ -98,4 +98,121 @@ describe('extractPageContext', () => {
     const selectors = new Set(ctx.elements.map((e) => e.selector));
     expect(selectors.size).toBe(ctx.elements.length);
   });
+
+  it('serializes tables row-by-row with headers and resolves selectors back to the table', () => {
+    const dom = new JSDOM(`
+      <!doctype html>
+      <html>
+        <body>
+          <main>
+            <h2>Comparison</h2>
+            <table>
+              <caption>Cloud Tiers</caption>
+              <thead>
+                <tr><th>Tier</th><th>Price</th><th>Storage</th></tr>
+              </thead>
+              <tbody>
+                <tr><td>Free</td><td>$0</td><td>5 GB</td></tr>
+                <tr><td>Team</td><td>$29</td><td>500 GB</td></tr>
+              </tbody>
+            </table>
+          </main>
+        </body>
+      </html>
+    `, { url: 'https://example.com/pricing' });
+
+    const ctx = extractPageContext(dom.window.document);
+    const tableChunk = ctx.chunks.find((c) => c.text.includes('Tier: Team'));
+    expect(tableChunk).toBeDefined();
+    expect(tableChunk?.heading).toBe('Comparison');
+    expect(tableChunk?.text).toContain('Cloud Tiers');
+    expect(tableChunk?.text).toContain('Tier: Free | Price: $0 | Storage: 5 GB');
+    expect(tableChunk?.text).toContain('Tier: Team | Price: $29 | Storage: 500 GB');
+
+    const el = dom.window.document.querySelector(tableChunk!.selector);
+    expect(el?.tagName).toBe('TABLE');
+  });
+
+  it('preserves code-block indentation, newlines, and language fence', () => {
+    const dom = new JSDOM(`
+      <!doctype html>
+      <html>
+        <body>
+          <main>
+            <h2>Quickstart</h2>
+            <pre><code class="language-python">def greet(name):
+    if name:
+        return f"hi {name}"
+    return "hi"</code></pre>
+          </main>
+        </body>
+      </html>
+    `, { url: 'https://example.com/docs' });
+
+    const ctx = extractPageContext(dom.window.document);
+    const codeChunk = ctx.chunks.find((c) => c.text.includes('def greet(name):'));
+    expect(codeChunk).toBeDefined();
+    expect(codeChunk?.text.startsWith('```python\n')).toBe(true);
+    expect(codeChunk?.text).toContain('\n    if name:\n        return f"hi {name}"');
+    expect(codeChunk?.text.endsWith('\n```')).toBe(true);
+
+    const el = dom.window.document.querySelector(codeChunk!.selector);
+    expect(el?.tagName).toBe('PRE');
+  });
+
+  it('extracts JSON-LD structured data and safely skips malformed JSON-LD', () => {
+    const dom = new JSDOM(`
+      <!doctype html>
+      <html>
+        <head>
+          <title>Acme Bottle</title>
+          <script type="application/ld+json">{ bad json</script>
+          <script type="application/ld+json">
+            {
+              "@context": "https://schema.org",
+              "@graph": [
+                {
+                  "@type": "Product",
+                  "name": "Insulated Bottle",
+                  "brand": { "@type": "Brand", "name": "TrailCo" },
+                  "offers": {
+                    "price": "34.50",
+                    "priceCurrency": "USD",
+                    "availability": "https://schema.org/InStock"
+                  },
+                  "aggregateRating": { "ratingValue": "4.7", "reviewCount": "89" }
+                },
+                {
+                  "@type": "Event",
+                  "name": "Product Launch",
+                  "startDate": "2027-02-01",
+                  "offers": { "price": "0", "priceCurrency": "USD" }
+                }
+              ]
+            }
+          </script>
+        </head>
+        <body>
+          <main>
+            <h1>Insulated Bottle</h1>
+            <p>Keeps beverages cold for 24 hours with double-wall steel.</p>
+          </main>
+        </body>
+      </html>
+    `, { url: 'https://shop.example.com/bottle' });
+
+    const ctx = extractPageContext(dom.window.document);
+    expect(ctx.metadata?.brand).toBe('TrailCo');
+    expect(ctx.metadata?.price).toBe('34.50');
+    expect(ctx.metadata?.priceCurrency).toBe('USD');
+    expect(ctx.metadata?.availability).toBe('In Stock');
+    expect(ctx.metadata?.rating).toBe('4.7');
+    expect(ctx.metadata?.startDate).toBe('2027-02-01');
+    expect(ctx.text).not.toContain('bad json');
+
+    const structured = ctx.chunks.find((c) => c.heading === 'Structured Details');
+    expect(structured).toBeDefined();
+    expect(structured?.text).toContain('Price: 34.50 USD');
+    expect(structured?.text).toContain('Availability: In Stock');
+  });
 });
